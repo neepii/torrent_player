@@ -10,8 +10,8 @@ import (
 )
 
 const (
-	// samplePath is the local-swarm fixture: one keyframe, 20 samples, 2 s.
-	samplePath = "../../testdata/swarm/sample.mp4"
+	// samplePath is the single-keyframe fixture: one keyframe, 20 samples, 2 s.
+	samplePath = "../../testdata/playback/singlekeyframe.mp4"
 	// multiKeyframePath is the same content re-encoded with a keyframe every
 	// 0.5 s, i.e. four chunks of five samples.
 	multiKeyframePath = "../../testdata/playback/multikeyframe.mp4"
