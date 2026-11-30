@@ -2,10 +2,16 @@ package playback
 
 import (
 	"io"
+	"sort"
 	"time"
 
 	"github.com/Eyevinn/mp4ff/mp4"
 )
+
+// nonVideoFragmentDuration is how much media a fragment of a track without
+// keyframes, such as an audio track, should describe when FragmentDuration is
+// zero. Without a target such a track would get one fragment per sample.
+const nonVideoFragmentDuration = time.Second
 
 // Remuxer rewrites a progressive (non-fragmented) MP4 file as fragmented MP4.
 //
@@ -27,8 +33,13 @@ type Remuxer struct {
 // WriteTo writes src as fragmented MP4 to w.
 //
 // src must be a progressive MP4 and must stay readable for the whole call,
-// since sample data is read on demand. Fragments are written as they are
-// produced, so a player can start before the last fragment exists.
+// since sample data is read on demand. Video and audio tracks are copied
+// without re-encoding; any other handler type is rejected.
+//
+// Every fragment carries the samples of exactly one track, and the fragments of
+// all tracks are written in media-time order, so the tracks are interleaved.
+// Fragments are written as they are produced, so a player can start before the
+// last fragment exists.
 func (r *Remuxer) WriteTo(w io.Writer, src io.ReadSeeker) error {
 	inFile, err := mp4.DecodeFile(src, mp4.WithDecodeMode(mp4.DecModeLazyMdat))
 	if err != nil {
@@ -40,16 +51,27 @@ func (r *Remuxer) WriteTo(w io.Writer, src io.ReadSeeker) error {
 	if inFile.Moov == nil || inFile.Moov.Mvhd == nil {
 		return errf("input has no moov box with an mvhd box")
 	}
-	if len(inFile.Moov.Traks) != 1 {
-		return errf("input has %d tracks, only single-track MP4 is supported", len(inFile.Moov.Traks))
+	if len(inFile.Moov.Traks) == 0 {
+		return errf("input has no tracks")
 	}
 
-	trak := inFile.Moov.Traks[0]
-	if err := checkTrack(trak); err != nil {
-		return err
+	tracks := make([]*track, 0, len(inFile.Moov.Traks))
+	for i, trak := range inFile.Moov.Traks {
+		if err := checkTrack(trak); err != nil {
+			return errf("track %d: %w", i+1, err)
+		}
+		bounds, err := r.fragmentBounds(trak)
+		if err != nil {
+			return errf("track %d: %w", i+1, err)
+		}
+		tracks = append(tracks, &track{
+			trak:      trak,
+			timescale: uint64(trak.Mdia.Mdhd.Timescale),
+			bounds:    bounds,
+		})
 	}
 
-	init, trackID, err := initSegment(inFile, trak)
+	init, err := initSegment(inFile, tracks)
 	if err != nil {
 		return err
 	}
@@ -58,18 +80,13 @@ func (r *Remuxer) WriteTo(w io.Writer, src io.ReadSeeker) error {
 	}
 	// The player cannot use any fragment before it has the init segment, so
 	// hand that out as soon as it exists rather than with the first fragment.
-	if f, ok := w.(flusher); ok {
-		if err := f.Flush(); err != nil {
-			return errf("flush init segment: %w", err)
-		}
+	if err := flush(w); err != nil {
+		return errf("flush init segment: %w", err)
 	}
 
-	bounds, err := r.fragmentBounds(trak)
-	if err != nil {
-		return err
-	}
-	for i, b := range bounds {
-		frag, err := createFragment(trak, src, trackID, uint32(i+1), b.start, b.end)
+	frags := orderFragments(tracks)
+	for i, f := range frags {
+		frag, err := createFragment(f.track.trak, src, f.track.trackID, uint32(i+1), f.bounds.start, f.bounds.end)
 		if err != nil {
 			return err
 		}
@@ -78,13 +95,56 @@ func (r *Remuxer) WriteTo(w io.Writer, src io.ReadSeeker) error {
 		}
 		// Hand the fragment to the player as soon as it exists instead of
 		// keeping it in a buffer until the whole stream has been remuxed.
-		if f, ok := w.(flusher); ok {
-			if err := f.Flush(); err != nil {
-				return errf("flush fragment %d: %w", i+1, err)
-			}
+		if err := flush(w); err != nil {
+			return errf("flush fragment %d: %w", i+1, err)
 		}
 	}
 	return nil
+}
+
+// flush pushes pending bytes to a writer that buffers them, so the player
+// receives each part of the stream as soon as it exists.
+func flush(w io.Writer) error {
+	f, ok := w.(flusher)
+	if !ok {
+		return nil
+	}
+	return f.Flush()
+}
+
+// track is one input track prepared for fragmenting.
+type track struct {
+	trak      *mp4.TrakBox
+	trackID   uint32 // output track ID, assigned by the init segment
+	timescale uint64
+	bounds    []sampleBounds
+}
+
+// orderedFragment is one track fragment waiting to be written.
+type orderedFragment struct {
+	track  *track
+	bounds sampleBounds
+}
+
+// startSeconds is the fragment's start media time in seconds.
+func (f orderedFragment) startSeconds() float64 {
+	return float64(f.bounds.decodeTime) / float64(f.track.timescale)
+}
+
+// orderFragments returns the fragments of all tracks in media-time order, so a
+// player receives the tracks interleaved instead of one complete track after
+// another.
+func orderFragments(tracks []*track) []orderedFragment {
+	var frags []orderedFragment
+	for _, t := range tracks {
+		for _, b := range t.bounds {
+			frags = append(frags, orderedFragment{track: t, bounds: b})
+		}
+	}
+	sort.SliceStable(frags, func(i, j int) bool {
+		return frags[i].startSeconds() < frags[j].startSeconds()
+	})
+	return frags
 }
 
 // flusher is a writer that holds back data until it is flushed, such as a
@@ -93,19 +153,20 @@ type flusher interface {
 	Flush() error
 }
 
-// checkTrack rejects tracks this remuxer cannot copy.
+// checkTrack rejects tracks this remuxer cannot copy. Video must be H.264;
+// audio is copied with whatever sample description it has.
 func checkTrack(trak *mp4.TrakBox) error {
 	if trak.Mdia == nil || trak.Mdia.Mdhd == nil || trak.Mdia.Hdlr == nil ||
 		trak.Mdia.Minf == nil || trak.Mdia.Minf.Stbl == nil {
 		return errf("track has no complete mdia/minf/stbl structure")
 	}
-	if got := trak.Mdia.Hdlr.HandlerType; got != "vide" {
-		return errf("track handler %q is not supported, only video is", got)
+	if trak.Mdia.Mdhd.Timescale == 0 {
+		return errf("track has a zero timescale")
 	}
 	stbl := trak.Mdia.Minf.Stbl
 	switch {
-	case stbl.Stsd == nil || stbl.Stsd.AvcX == nil:
-		return errf("track has no AVC sample description")
+	case stbl.Stsd == nil:
+		return errf("track has no stsd box")
 	case stbl.Stts == nil:
 		return errf("track has no stts box")
 	case stbl.Stsz == nil:
@@ -115,37 +176,70 @@ func checkTrack(trak *mp4.TrakBox) error {
 	case stbl.Stco == nil && stbl.Co64 == nil:
 		return errf("track has no stco or co64 box")
 	}
+
+	switch handler := trak.Mdia.Hdlr.HandlerType; handler {
+	case "vide":
+		if stbl.Stsd.AvcX == nil {
+			return errf("video track has no AVC sample description")
+		}
+	case "soun":
+		if len(stbl.Stsd.Children) == 0 {
+			return errf("audio track has no sample description")
+		}
+	default:
+		return errf("track handler %q is not supported, only video and audio are", handler)
+	}
+
 	if err := trak.CheckDataIsSelfContained(); err != nil {
 		return errf("track data is not self-contained: %w", err)
 	}
 	return nil
 }
 
-// initSegment builds the fragmented init segment for trak and returns the track
-// ID used in the fragments.
-func initSegment(inFile *mp4.File, trak *mp4.TrakBox) (*mp4.InitSegment, uint32, error) {
+// initSegment builds the fragmented init segment for tracks and assigns each
+// track the output track ID used in its fragments.
+func initSegment(inFile *mp4.File, tracks []*track) (*mp4.InitSegment, error) {
 	init := mp4.CreateEmptyInit()
 	init.Moov.Mvhd.Timescale = inFile.Moov.Mvhd.Timescale
 	init.Moov.Mvex.AddChild(&mp4.MehdBox{FragmentDuration: int64(inFile.Moov.Mvhd.Duration)})
 
-	out := init.AddEmptyTrack(trak.Mdia.Mdhd.Timescale, "video", trak.Mdia.Mdhd.GetLanguage())
-	out.Mdia.Minf.Stbl.Stsd.AddChild(trak.Mdia.Minf.Stbl.Stsd.AvcX)
+	for _, t := range tracks {
+		trak := t.trak
+		// The handler type doubles as the media type: CreateHdlr accepts both
+		// "vide"/"soun" and "video"/"audio".
+		out := init.AddEmptyTrack(trak.Mdia.Mdhd.Timescale, trak.Mdia.Hdlr.HandlerType, trak.Mdia.Mdhd.GetLanguage())
+		// Copy the sample descriptions unchanged: payloads are never re-encoded,
+		// so the codec configuration has to travel as it is.
+		for _, entry := range trak.Mdia.Minf.Stbl.Stsd.Children {
+			out.Mdia.Minf.Stbl.Stsd.AddChild(entry)
+		}
+		// The edit list carries the encoder delay and start offset that keep the
+		// tracks aligned; dropping it shifts audio against video.
+		if edts := trak.Edts; edts != nil {
+			out.Edts = edts
+			out.Children = []mp4.Box{out.Tkhd, edts, out.Mdia}
+		}
+		t.trackID = out.Tkhd.TrackID
+	}
 
 	ftyp, err := init.GenerateFtyp(mp4.FtypOptions{})
 	if err != nil {
-		return nil, 0, errf("generate ftyp: %w", err)
+		return nil, errf("generate ftyp: %w", err)
 	}
 	init.SetFtyp(ftyp)
-	return init, out.Tkhd.TrackID, nil
+	return init, nil
 }
 
-// sampleBounds is an inclusive, one-based sample number interval.
+// sampleBounds is an inclusive, one-based sample number interval together with
+// the decode time of its first sample, in the track's timescale.
 type sampleBounds struct {
 	start, end uint32
+	decodeTime uint64
 }
 
-// fragmentBounds splits the track's samples into fragments that start at a
-// keyframe.
+// fragmentBounds splits the track's samples into fragments. Video fragments
+// start at a keyframe; tracks without keyframes, such as audio, are split at a
+// target duration so they do not produce one fragment per sample.
 func (r *Remuxer) fragmentBounds(trak *mp4.TrakBox) ([]sampleBounds, error) {
 	stbl := trak.Mdia.Minf.Stbl
 	nrSamples := trak.GetNrSamples()
@@ -153,48 +247,59 @@ func (r *Remuxer) fragmentBounds(trak *mp4.TrakBox) ([]sampleBounds, error) {
 		return nil, errf("track has no samples")
 	}
 
-	var starts []uint32
-	var lastDecodeTime uint64
-	haveStart := false
+	video := trak.Mdia.Hdlr.HandlerType == "vide"
+	target := r.trackFragmentDuration(trak)
+
+	var bounds []sampleBounds
+	var lastStart uint64
 	for nr := uint32(1); nr <= nrSamples; nr++ {
-		if stbl.Stss != nil && !stbl.Stss.IsSyncSample(nr) {
-			continue
+		start := false
+		switch {
+		case len(bounds) == 0:
+			start = true
+		case video && stbl.Stss != nil && !stbl.Stss.IsSyncSample(nr):
+			// Fragments may only start at a keyframe.
+		case target == 0:
+			start = true
+		default:
+			decodeTime, _, err := stbl.Stts.GetDecodeTime(nr)
+			if err != nil {
+				return nil, errf("decode time of sample %d: %w", nr, err)
+			}
+			start = decodeTime-lastStart >= target
 		}
-		if !haveStart {
-			starts = append(starts, nr)
-			haveStart = true
-			lastDecodeTime, _, _ = stbl.Stts.GetDecodeTime(nr)
-			continue
-		}
-		if r.FragmentDuration <= 0 {
-			starts = append(starts, nr)
+		if !start {
 			continue
 		}
 		decodeTime, _, err := stbl.Stts.GetDecodeTime(nr)
 		if err != nil {
 			return nil, errf("decode time of sample %d: %w", nr, err)
 		}
-		if decodeTime-lastDecodeTime >= r.fragmentDuration(trak) {
-			starts = append(starts, nr)
-			lastDecodeTime = decodeTime
-		}
+		bounds = append(bounds, sampleBounds{start: nr, decodeTime: decodeTime})
+		lastStart = decodeTime
 	}
 
-	bounds := make([]sampleBounds, len(starts))
-	for i, start := range starts {
-		end := nrSamples
-		if i+1 < len(starts) {
-			end = starts[i+1] - 1
+	for i := range bounds {
+		bounds[i].end = nrSamples
+		if i+1 < len(bounds) {
+			bounds[i].end = bounds[i+1].start - 1
 		}
-		bounds[i] = sampleBounds{start: start, end: end}
 	}
 	return bounds, nil
 }
 
-// fragmentDuration converts FragmentDuration to the track's media timescale.
-func (r *Remuxer) fragmentDuration(trak *mp4.TrakBox) uint64 {
+// trackFragmentDuration converts FragmentDuration to the track's media
+// timescale. Zero means a fragment at every keyframe, which only works for
+// video; other tracks fall back to nonVideoFragmentDuration.
+func (r *Remuxer) trackFragmentDuration(trak *mp4.TrakBox) uint64 {
 	timescale := uint64(trak.Mdia.Mdhd.Timescale)
-	return uint64(r.FragmentDuration) * timescale / uint64(time.Second)
+	if r.FragmentDuration > 0 {
+		return uint64(r.FragmentDuration) * timescale / uint64(time.Second)
+	}
+	if trak.Mdia.Hdlr.HandlerType == "vide" {
+		return 0
+	}
+	return uint64(nonVideoFragmentDuration) * timescale / uint64(time.Second)
 }
 
 // createFragment builds one moof/mdat fragment for the given sample interval.
