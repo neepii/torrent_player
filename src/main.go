@@ -28,6 +28,8 @@ const (
 	// streamed input, so the demuxer otherwise skips the mdat while probing
 	// and then cannot seek back on the non-seekable socket.
 	ignoreIndexOption = "--demuxer-lavf-o=fflags=+ignidx"
+	streamBufferOption = "--stream-buffer-size=64MiB"
+	demuxerMaxBytesOption = "--demuxer-max-bytes=32MiB"
 )
 
 func main() {
@@ -132,7 +134,7 @@ func run(cfg *cli.Config) error {
 
 	player := playback.Player{
 		SocketPath: cfg.SocketFile,
-		Args:       []string{ignoreIndexOption},
+		Args:       []string{ignoreIndexOption, streamBufferOption, demuxerMaxBytesOption},
 		Stdout:     os.Stdout,
 		Stderr:     os.Stderr,
 	}
