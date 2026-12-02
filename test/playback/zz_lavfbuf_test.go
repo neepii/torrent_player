@@ -13,16 +13,22 @@ import (
 	"github.com/neepii/torrent_player/src/playback"
 )
 
-func dialIPC3(t *testing.T, path string) net.Conn {
+// dialIPC connects to mpv's IPC socket. It returns nil if mpv exits before the
+// socket appears, which is a result worth reporting rather than a test failure.
+func dialIPC3(t *testing.T, path string, done <-chan struct{}) net.Conn {
 	t.Helper()
 	deadline := time.Now().Add(10 * time.Second)
 	for time.Now().Before(deadline) {
 		if c, err := net.Dial("unix", path); err == nil {
 			return c
 		}
+		select {
+		case <-done:
+			return nil
+		default:
+		}
 		time.Sleep(20 * time.Millisecond)
 	}
-	t.Fatalf("mpv ipc %s did not appear", path)
 	return nil
 }
 
@@ -48,6 +54,7 @@ func runSwitch(t *testing.T, src string, opts []string, switchAt time.Duration) 
 	if err != nil {
 		t.Fatal(err)
 	}
+	defer f.Close()
 	streamErr := make(chan error, 1)
 	go func() { streamErr <- a.Stream(l, f) }()
 
@@ -59,35 +66,84 @@ func runSwitch(t *testing.T, src string, opts []string, switchAt time.Duration) 
 	args = append(args, "ffmpeg://unix:"+socketPath)
 	cmd := exec.Command("mpv", args...)
 	if err := cmd.Start(); err != nil {
-		t.Fatal(err)
+		l.Close()
+		t.Fatalf("start mpv: %v", err)
 	}
-	wait := make(chan error, 1)
-	go func() { wait <- cmd.Wait() }()
-	conn := dialIPC3(t, ipcPath)
-	time.Sleep(switchAt)
-	e1 := ipc3(t, conn, "cycle", "audio")
-	time.Sleep(1200 * time.Millisecond)
-	e2 := ipc3(t, conn, "cycle", "audio")
-	time.Sleep(6 * time.Second)
-	_ = ipc3(t, conn, "quit")
+	// done is closed once mpv exits; waitErr is only read after that.
+	done := make(chan struct{})
+	var waitErr error
+	go func() {
+		waitErr = cmd.Wait()
+		close(done)
+	}()
+
+	conn := dialIPC3(t, ipcPath, done)
+	if conn == nil {
+		verdict = "no-ipc"
+	} else {
+		time.Sleep(switchAt)
+		if err := ipc3(t, conn, "cycle", "audio"); err != nil {
+			verdict = "ipc-dead"
+		}
+		time.Sleep(1200 * time.Millisecond)
+		if err := ipc3(t, conn, "cycle", "audio"); err != nil {
+			verdict = "ipc-dead"
+		}
+		time.Sleep(6 * time.Second)
+		select {
+		case <-done:
+			// mpv quit on its own, e.g. after a seek the socket cannot serve.
+			verdict = strings.TrimSpace(verdict + " exited-early")
+		default:
+			_ = ipc3(t, conn, "quit")
+		}
+	}
+
+	// Closing the listener releases Stream if mpv never connected, so the
+	// goroutine below cannot outlive the test.
+	l.Close()
+	// The log file is only complete once mpv has exited.
 	select {
-	case <-wait:
+	case <-done:
 	case <-time.After(10 * time.Second):
+		cmd.Process.Kill()
+		<-done
+		verdict = strings.TrimSpace(verdict + " kill-timeout")
 	}
-	conn.Close()
-	data, _ := os.ReadFile(logPath)
+	if waitErr != nil && !strings.Contains(verdict, "exited-early") {
+		verdict = strings.TrimSpace(verdict + " exit=" + waitErr.Error())
+	}
+	if conn != nil {
+		conn.Close()
+	}
+
+	data, err := os.ReadFile(logPath)
+	if err != nil {
+		t.Fatalf("read mpv log: %v", err)
+	}
 	log := string(data)
-	verdict = "ok"
-	if e1 != nil || e2 != nil {
-		verdict = "ipc-dead"
-	}
 	if strings.Contains(log, "Errors when loading file") {
 		verdict = "load-error"
+	}
+	if verdict == "" {
+		verdict = "ok"
 	}
 	if err := <-streamErr; err != nil {
 		verdict += " streamErr=" + err.Error()
 	}
+	if verdict != "ok" {
+		t.Logf("mpv log tail:\n%s", logTail(log, 20))
+	}
 	return strings.Count(log, "Seek failed"), strings.Count(log, "partial file"), verdict
+}
+
+// logTail returns the last n lines of log.
+func logTail(log string, n int) string {
+	lines := strings.Split(strings.TrimSpace(log), "\n")
+	if len(lines) > n {
+		lines = lines[len(lines)-n:]
+	}
+	return strings.Join(lines, "\n")
 }
 
 func TestDbgLavfBuf(t *testing.T) {
