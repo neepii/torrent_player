@@ -40,6 +40,16 @@ func main() {
 // run connects the parser, tracker, piece source and playback adapter and
 // streams the torrent to the player until playback ends.
 func run(cfg *cli.Config) error {
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	return runWithPlayer(ctx, cfg, playback.Player{Args: []string{ignoreIndexOption}, Stdout: os.Stdout, Stderr: os.Stderr})
+}
+
+// runWithPlayer allows local integration tests to use a controlled player process.
+func runWithPlayer(parent context.Context, cfg *cli.Config, player playback.Player) error {
+	ctx, cancel := context.WithCancel(parent)
+	defer cancel()
+
 	data, err := os.ReadFile(cfg.TorrentFile)
 	if err != nil {
 		return fmt.Errorf("torrent: %w", err)
@@ -53,7 +63,7 @@ func run(cfg *cli.Config) error {
 	var peerID [20]byte
 	copy(peerID[:], standardPeerID)
 
-	response, err := tracker.Announce(context.Background(), meta.AnnounceURL, tracker.AnnounceRequest{
+	response, err := tracker.Announce(ctx, meta.AnnounceURL, tracker.AnnounceRequest{
 		InfoHash: meta.InfoHash,
 		PeerID:   peerID,
 		Port:     standardPort,
@@ -71,7 +81,7 @@ func run(cfg *cli.Config) error {
 		return errors.New("tracker: no peers")
 	}
 
-	source, err := download.New(meta, response.Peers, peerID, download.Options{})
+	source, err := download.New(meta, response.Peers, peerID, download.Options{Context: ctx})
 	if err != nil {
 		return err
 	}
@@ -90,34 +100,39 @@ func run(cfg *cli.Config) error {
 	defer listener.Close()
 	defer os.Remove(cfg.SocketFile)
 
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	defer stop()
-
 	streamErr := make(chan error, 1)
-	go func() { streamErr <- adapter.Stream(listener, reader) }()
+	go func() { streamErr <- adapter.StreamContext(ctx, listener, reader) }()
+	player.SocketPath = cfg.SocketFile
 
-	player := playback.Player{
-		SocketPath: cfg.SocketFile,
-		Args:       []string{ignoreIndexOption},
-		Stdout:     os.Stdout,
-		Stderr:     os.Stderr,
-	}
 	cmd, err := player.Start(ctx)
 	if err != nil {
+		cancel()
 		listener.Close()
 		<-streamErr
 		return err
 	}
 
-	waitErr := cmd.Wait()
-	// The player may exit before connecting or while the stream is running.
-	// Closing the listener and waiting for Stream lets both sides finish
-	// without leaving a goroutine behind.
-	listener.Close()
-	streamErrVal := <-streamErr
-
-	if ctx.Err() != nil {
+	playerErr := make(chan error, 1)
+	go func() { playerErr <- cmd.Wait() }()
+	var waitErr, streamErrVal error
+	playerExitedFirst := false
+	select {
+	case waitErr = <-playerErr:
+		playerExitedFirst = true
+		cancel()
+		streamErrVal = <-streamErr
+	case streamErrVal = <-streamErr:
+		if streamErrVal != nil {
+			cancel()
+		}
+		waitErr = <-playerErr
+	}
+	if parent.Err() != nil {
 		return nil
+	}
+
+	if playerExitedFirst && waitErr != nil {
+		return fmt.Errorf("player: %w", waitErr)
 	}
 	if streamErrVal != nil {
 		return streamErrVal
