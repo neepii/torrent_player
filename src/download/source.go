@@ -2,9 +2,11 @@
 package download
 
 import (
+	"context"
 	"crypto/sha1"
 	"fmt"
 	"io"
+	"net"
 	"time"
 
 	"github.com/neepii/torrent_player/src/peer"
@@ -19,6 +21,8 @@ const (
 
 // Options controls bounded retries and the deadline for each piece attempt.
 type Options struct {
+	// Context cancels dialing, handshake, and pending block reads. Nil means Background.
+	Context  context.Context
 	Timeout  time.Duration
 	Attempts int
 }
@@ -36,6 +40,7 @@ type Source struct {
 	availabilityKnown bool
 	choked            bool
 	closed            bool
+	stopConnection    func() bool
 }
 
 var _ pipeline.PieceSource = (*Source)(nil)
@@ -65,6 +70,9 @@ func New(meta *torrent.TorrentData, peers []pipeline.PeerData, peerID [20]byte, 
 	if opts.Timeout < 0 || opts.Attempts < 1 {
 		return nil, fmt.Errorf("download: invalid options")
 	}
+	if opts.Context == nil {
+		opts.Context = context.Background()
+	}
 	info := meta.Info
 	info.Pieces = append([]byte(nil), info.Pieces...)
 	return &Source{info: info, hash: meta.InfoHash, peerID: peerID, peers: append([]pipeline.PeerData(nil), peers...), options: opts}, nil
@@ -85,15 +93,25 @@ func (s *Source) ReadPiece() ([]byte, error) {
 	}
 	var last error
 	for attempt := 0; attempt < s.options.Attempts; attempt++ {
+		if err := s.options.Context.Err(); err != nil {
+			return nil, fmt.Errorf("download: %w", err)
+		}
 		if s.conn == nil {
 			p := s.peers[attempt%len(s.peers)]
-			cfg := &peer.ClientConfig{Handshake: &peer.HandshakeConfig{Timeout: s.options.Timeout, ExpectedPeerID: p.ID}}
-			conn, err := peer.Dial(p.AddrPort.String(), s.hash, s.peerID, cfg)
+			raw, err := (&net.Dialer{Timeout: s.options.Timeout}).DialContext(s.options.Context, "tcp", p.AddrPort.String())
 			if err != nil {
 				last = err
 				continue
 			}
+			conn := peer.NewConn(raw, &peer.HandshakeConfig{Timeout: s.options.Timeout, ExpectedPeerID: p.ID})
+			s.stopConnection = context.AfterFunc(s.options.Context, func() { _ = raw.Close() })
 			s.conn = conn
+			if _, err = conn.DoClientHandshake(peer.NewHandshake(s.hash, s.peerID)); err != nil {
+				last = err
+				s.disconnect()
+				continue
+			}
+
 			s.choked = true
 			s.available = nil
 			s.availabilityKnown = false
@@ -184,6 +202,10 @@ func (s *Source) readPiece(size int) ([]byte, error) {
 	return data, nil
 }
 func (s *Source) disconnect() {
+	if s.stopConnection != nil {
+		s.stopConnection()
+		s.stopConnection = nil
+	}
 	if s.conn != nil {
 		_ = s.conn.Close()
 		s.conn = nil
@@ -196,6 +218,10 @@ func (s *Source) Close() error {
 		return nil
 	}
 	s.closed = true
+	if s.stopConnection != nil {
+		s.stopConnection()
+		s.stopConnection = nil
+	}
 	if s.conn != nil {
 		err := s.conn.Close()
 		s.conn = nil

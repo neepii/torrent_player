@@ -4,7 +4,6 @@ on:
   push:
     branches: [ main ]
   pull_request:
-    branches: [ main ]
 
 jobs:
   test:
@@ -29,6 +28,9 @@ jobs:
 
       - name: Lint check
         run: go vet ./...
+
+      - name: Deterministic failure regressions
+        run: go test -race ./src ./src/download -run 'TestStartup|TestFailure|TestCancellation|TestRetries' -count=1 -timeout 60s
 
       - name: Run Tests
         run: go test -v ./...
