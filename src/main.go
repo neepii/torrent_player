@@ -150,6 +150,17 @@ func run(cfg *cli.Config) error {
 	cancel()
 	announce_wg.Wait()
 
+	_, err = tracker.Announce(context.Background(), meta.AnnounceURL, tracker.AnnounceRequest{
+		InfoHash: meta.InfoHash,
+		PeerID:   peerID,
+		Port:     standardPort,
+		Left:     meta.Info.Length,
+		Event:    tracker.EventStopped,
+	})
+	if err != nil {
+		return err
+	}
+
 	if ctx.Err() != nil {
 		return nil
 	}
