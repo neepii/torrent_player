@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"sync"
+	"time"
 	"os"
 	"os/signal"
 	"sync"
@@ -54,7 +56,7 @@ func run(cfg *cli.Config) error {
 
 	var peerID [20]byte
 	copy(peerID[:], standardPeerID)
-
+	
 	announce_ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	announceRequest := tracker.AnnounceRequest{
