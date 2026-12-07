@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"sync"
+	"time"
 	"os"
 	"os/signal"
 	"syscall"
@@ -52,17 +54,46 @@ func run(cfg *cli.Config) error {
 
 	var peerID [20]byte
 	copy(peerID[:], standardPeerID)
-
-	response, err := tracker.Announce(context.Background(), meta.AnnounceURL, tracker.AnnounceRequest{
+	
+	announce_ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	announceRequest := tracker.AnnounceRequest{
 		InfoHash: meta.InfoHash,
 		PeerID:   peerID,
 		Port:     standardPort,
 		Left:     meta.Info.Length,
 		Event:    tracker.EventStarted,
-	})
+	}
+
+	// First announce
+	response, err := tracker.Announce(context.Background(), meta.AnnounceURL, announceRequest)
 	if err != nil {
 		return err
 	}
+
+	// Periodic announce to update peers, etc.
+	var announce_wg sync.WaitGroup
+	announce_wg.Add(1)
+	go func(ctx context.Context, response *tracker.Response) {
+		defer announce_wg.Done()
+
+		ticker := time.NewTicker(response.Interval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				new_response, err := tracker.Announce(context.Background(), meta.AnnounceURL, announceRequest)
+				fmt.Fprintf(os.Stdout, "\ntracker: %d peers, interval %s\n", len(response.Peers), response.Interval)
+				if err != nil {
+					return
+				}
+				response = new_response
+			}
+		}
+	}(announce_ctx, response)
+
 	fmt.Fprintf(os.Stdout, "tracker: %d peers, interval %s\n", len(response.Peers), response.Interval)
 	for _, peer := range response.Peers {
 		fmt.Fprintf(os.Stdout, "peer: %s\n", peer)
@@ -115,6 +146,9 @@ func run(cfg *cli.Config) error {
 	// without leaving a goroutine behind.
 	listener.Close()
 	streamErrVal := <-streamErr
+
+	cancel()
+	announce_wg.Wait()
 
 	if ctx.Err() != nil {
 		return nil
