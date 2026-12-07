@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"os"
 
 	"github.com/neepii/torrent_player/src/pipeline"
 )
@@ -11,14 +12,15 @@ import (
 // Reader adapts a sequential piece source to an io.ReadSeeker over the
 // torrent's file bytes.
 //
-// Pieces are requested on demand and kept in memory, so the remuxer can seek
-// back over data that has already been downloaded.
+// Pieces are requested on demand and buffered in a temporary file, so the
+// remuxer can seek back over data that has already been downloaded.
 type Reader struct {
-	source pipeline.PieceSource
-	size   int64
-	data   []byte
-	eof    bool
-	pos    int64
+	source     pipeline.PieceSource
+	size       int64
+	data       *os.File
+	downloaded int64
+	eof        bool
+	pos        int64
 }
 
 var _ io.ReadSeeker = (*Reader)(nil)
@@ -31,7 +33,11 @@ func NewReader(source pipeline.PieceSource, size int64) (*Reader, error) {
 	if size < 0 {
 		return nil, fmt.Errorf("download: negative file length %d", size)
 	}
-	return &Reader{source: source, size: size}, nil
+	data, err := os.CreateTemp("", "buffer-*.bin")
+	if err != nil {
+		return nil, fmt.Errorf("download: create temp file: %w", err)
+	}
+	return &Reader{source: source, size: size, data: data}, nil
 }
 
 // Read returns the next bytes of the file, downloading pieces as needed.
@@ -51,14 +57,17 @@ func (r *Reader) Read(p []byte) (int, error) {
 		return 0, err
 	}
 
-	n := copy(p, r.data[r.pos:end])
+	n, err := r.data.ReadAt(p[:int(end-r.pos)], r.pos)
 	r.pos += int64(n)
-	return n, nil
+	if errors.Is(err, io.EOF) {
+		err = nil
+	}
+	return n, err
 }
 
 // fill requests pieces until data holds at least end bytes.
 func (r *Reader) fill(end int64) error {
-	for int64(len(r.data)) < end && !r.eof {
+	for r.downloaded < end && !r.eof {
 		piece, err := r.source.ReadPiece()
 		if errors.Is(err, io.EOF) {
 			r.eof = true
@@ -70,15 +79,18 @@ func (r *Reader) fill(end int64) error {
 		if len(piece) == 0 {
 			return fmt.Errorf("download: piece source returned an empty piece")
 		}
-		if int64(len(r.data))+int64(len(piece)) > r.size {
+		if r.downloaded+int64(len(piece)) > r.size {
 			return fmt.Errorf("download: piece data exceeds file length %d", r.size)
 		}
-		r.data = append(r.data, piece...)
+		if _, err := r.data.WriteAt(piece, r.downloaded); err != nil {
+			return fmt.Errorf("download: write buffer: %w", err)
+		}
+		r.downloaded += int64(len(piece))
 	}
 
-	if int64(len(r.data)) < end {
+	if r.downloaded < end {
 		return fmt.Errorf("download: piece source ended at %d of %d bytes: %w",
-			len(r.data), r.size, io.ErrUnexpectedEOF)
+			r.downloaded, r.size, io.ErrUnexpectedEOF)
 	}
 	return nil
 }
@@ -105,4 +117,18 @@ func (r *Reader) Seek(offset int64, whence int) (int64, error) {
 	}
 	r.pos = pos
 	return pos, nil
+}
+
+// Close closes and removes the temporary buffer file.
+func (r *Reader) Close() error {
+	if r.data == nil {
+		return nil
+	}
+	name := r.data.Name()
+	err := r.data.Close()
+	r.data = nil
+	if removeErr := os.Remove(name); err == nil {
+		err = removeErr
+	}
+	return err
 }
