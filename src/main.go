@@ -4,11 +4,11 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"sync"
-	"time"
 	"os"
 	"os/signal"
+	"sync"
 	"syscall"
+	"time"
 
 	"github.com/neepii/torrent_player/src/cli"
 	"github.com/neepii/torrent_player/src/download"
@@ -54,7 +54,7 @@ func run(cfg *cli.Config) error {
 
 	var peerID [20]byte
 	copy(peerID[:], standardPeerID)
-	
+
 	announce_ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	announceRequest := tracker.AnnounceRequest{
@@ -112,6 +112,7 @@ func run(cfg *cli.Config) error {
 	if err != nil {
 		return err
 	}
+	defer reader.Close()
 
 	adapter := playback.Adapter{SocketPath: cfg.SocketFile}
 	listener, err := adapter.Listen()
