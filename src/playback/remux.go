@@ -32,8 +32,10 @@ type Remuxer struct {
 
 // WriteTo writes src as fragmented MP4 to w.
 //
-// src must be a progressive MP4 and must stay readable for the whole call,
-// since sample data is read on demand. Video and audio tracks are copied
+// src must be a progressive, faststart MP4: the moov box has to come before
+// every mdat box, so the movie header can be read without pulling the sample
+// data through a sequential source first. src must stay readable for the whole
+// call, since sample data is read on demand. Video and audio tracks are copied
 // without re-encoding; any other handler type is rejected.
 //
 // Every fragment carries the samples of exactly one track, and the fragments of
@@ -53,6 +55,9 @@ func (r *Remuxer) WriteTo(w io.Writer, src io.ReadSeeker) error {
 	}
 	if len(inFile.Moov.Traks) == 0 {
 		return errf("input has no tracks")
+	}
+	if err := checkFastStart(inFile); err != nil {
+		return err
 	}
 
 	tracks := make([]*track, 0, len(inFile.Moov.Traks))
@@ -97,6 +102,28 @@ func (r *Remuxer) WriteTo(w io.Writer, src io.ReadSeeker) error {
 		// keeping it in a buffer until the whole stream has been remuxed.
 		if err := flush(w); err != nil {
 			return errf("flush fragment %d: %w", i+1, err)
+		}
+	}
+	return nil
+}
+
+// checkFastStart requires moov to precede every mdat box.
+//
+// moov carries the sample tables the remuxer needs to plan the fragments, and
+// it is read before any fragment is written. If an mdat box comes first, a
+// source that can only be read in file order has to serve all of that mdat
+// before the init segment exists, so the player would get nothing until the
+// whole file has been downloaded.
+func checkFastStart(inFile *mp4.File) error {
+	seenMoov := false
+	for _, box := range inFile.Children {
+		switch box.Type() {
+		case "moov":
+			seenMoov = true
+		case "mdat":
+			if !seenMoov {
+				return errf("input is not faststart: an mdat box precedes moov, so playback cannot start before the whole file has been downloaded")
+			}
 		}
 	}
 	return nil

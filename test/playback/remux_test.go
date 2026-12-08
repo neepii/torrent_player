@@ -2,6 +2,8 @@ package playback_test
 
 import (
 	"bytes"
+	"encoding/binary"
+	"os"
 	"strings"
 	"testing"
 
@@ -35,6 +37,59 @@ func TestRemuxerWritesInitSegmentThenOneFragment(t *testing.T) {
 	if samples != 20 {
 		t.Errorf("samples = %d, want 20", samples)
 	}
+}
+
+// TestRemuxerRejectsMoovAfterMdat checks that a source the remuxer cannot
+// stream from is rejected instead of silently reading the whole file: with moov
+// after mdat, the sample tables only arrive once every sample byte has been
+// read from a sequential source.
+func TestRemuxerRejectsMoovAfterMdat(t *testing.T) {
+	raw, err := os.ReadFile(samplePath)
+	if err != nil {
+		t.Fatalf("read fixture: %v", err)
+	}
+
+	var out bytes.Buffer
+	r := playback.Remuxer{}
+	err = r.WriteTo(&out, bytes.NewReader(moovAfterMdat(t, raw)))
+	if err == nil {
+		t.Fatal("WriteTo succeeded for a non-faststart input")
+	}
+	if !strings.Contains(err.Error(), "not faststart") {
+		t.Errorf("WriteTo error = %v, want a faststart error", err)
+	}
+	if out.Len() != 0 {
+		t.Errorf("WriteTo wrote %d bytes before failing, want none", out.Len())
+	}
+}
+
+// moovAfterMdat returns data with the top-level boxes reordered so that moov
+// comes last. Sample offsets are not adjusted, which is fine here: the
+// faststart check rejects the file before any sample data is read.
+func moovAfterMdat(t *testing.T, data []byte) []byte {
+	t.Helper()
+	var moov, rest []byte
+	for off := 0; off < len(data); {
+		if off+8 > len(data) {
+			t.Fatalf("truncated box header at offset %d of %d bytes", off, len(data))
+		}
+		size := int(binary.BigEndian.Uint32(data[off : off+4]))
+		typ := string(data[off+4 : off+8])
+		if size < 8 || off+size > len(data) {
+			t.Fatalf("invalid size %d for box %q at offset %d", size, typ, off)
+		}
+		box := data[off : off+size]
+		if typ == "moov" {
+			moov = box
+		} else {
+			rest = append(rest, box...)
+		}
+		off += size
+	}
+	if moov == nil {
+		t.Fatal("fixture has no moov box")
+	}
+	return append(rest, moov...)
 }
 
 // TestRemuxerUsesEmptyMoovAndDefaultBaseMoof checks the two movflags that make

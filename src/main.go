@@ -25,8 +25,8 @@ const (
 	// MP4 streams sequentially. FFmpeg's unix protocol is not marked as a
 	// streamed input, so the demuxer otherwise skips the mdat while probing
 	// and then cannot seek back on the non-seekable socket.
-	ignoreIndexOption = "--demuxer-lavf-o=fflags=+ignidx"
-	streamBufferOption = "--stream-buffer-size=64MiB"
+	ignoreIndexOption     = "--demuxer-lavf-o=fflags=+ignidx"
+	streamBufferOption    = "--stream-buffer-size=64MiB"
 	demuxerMaxBytesOption = "--demuxer-max-bytes=32MiB"
 )
 
@@ -56,7 +56,7 @@ func run(cfg *cli.Config) error {
 
 	var peerID [20]byte
 	copy(peerID[:], standardPeerID)
-	
+
 	announce_ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	announceRequest := tracker.AnnounceRequest{
