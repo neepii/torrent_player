@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/signal"
 	"syscall"
+	"time"
 
 	"github.com/neepii/torrent_player/src/cli"
 	"github.com/neepii/torrent_player/src/download"
@@ -23,7 +24,9 @@ const (
 	// MP4 streams sequentially. FFmpeg's unix protocol is not marked as a
 	// streamed input, so the demuxer otherwise skips the mdat while probing
 	// and then cannot seek back on the non-seekable socket.
-	ignoreIndexOption = "--demuxer-lavf-o=fflags=+ignidx"
+	ignoreIndexOption     = "--demuxer-lavf-o=fflags=+ignidx"
+	streamBufferOption    = "--stream-buffer-size=64MiB"
+	demuxerMaxBytesOption = "--demuxer-max-bytes=32MiB"
 )
 
 func main() {
@@ -42,7 +45,7 @@ func main() {
 func run(cfg *cli.Config) error {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	return runWithPlayer(ctx, cfg, playback.Player{Args: []string{ignoreIndexOption}, Stdout: os.Stdout, Stderr: os.Stderr})
+	return runWithPlayer(ctx, cfg, playback.Player{Args: []string{ignoreIndexOption, streamBufferOption, demuxerMaxBytesOption}, Stdout: os.Stdout, Stderr: os.Stderr})
 }
 
 // runWithPlayer allows local integration tests to use a controlled player process.
@@ -63,13 +66,14 @@ func runWithPlayer(parent context.Context, cfg *cli.Config, player playback.Play
 	var peerID [20]byte
 	copy(peerID[:], standardPeerID)
 
-	response, err := tracker.Announce(ctx, meta.AnnounceURL, tracker.AnnounceRequest{
+	announce := tracker.AnnounceRequest{
 		InfoHash: meta.InfoHash,
 		PeerID:   peerID,
 		Port:     standardPort,
 		Left:     meta.Info.Length,
 		Event:    tracker.EventStarted,
-	})
+	}
+	response, err := tracker.Announce(ctx, meta.AnnounceURL, announce)
 	if err != nil {
 		return err
 	}
@@ -92,6 +96,8 @@ func runWithPlayer(parent context.Context, cfg *cli.Config, player playback.Play
 		return err
 	}
 
+	defer reader.Close()
+
 	adapter := playback.Adapter{SocketPath: cfg.SocketFile}
 	listener, err := adapter.Listen()
 	if err != nil {
@@ -112,6 +118,37 @@ func runWithPlayer(parent context.Context, cfg *cli.Config, player playback.Play
 		return err
 	}
 
+	announceDone := make(chan struct{})
+	go func() {
+		defer close(announceDone)
+		request := announce
+		request.Event = tracker.EventRegular
+		timer := time.NewTimer(response.Interval)
+		defer timer.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-timer.C:
+				update, err := tracker.Announce(ctx, meta.AnnounceURL, request)
+				if err != nil {
+					return
+				}
+				fmt.Fprintf(os.Stdout, "tracker: %d peers, interval %s\n", len(update.Peers), update.Interval)
+				timer.Reset(update.Interval)
+			}
+		}
+	}()
+	defer func() {
+		cancel()
+		<-announceDone
+		stopCtx, stop := context.WithTimeout(context.Background(), 2*time.Second)
+		defer stop()
+		announce.Event = tracker.EventStopped
+		if _, err := tracker.Announce(stopCtx, meta.AnnounceURL, announce); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+		}
+	}()
 	playerErr := make(chan error, 1)
 	go func() { playerErr <- cmd.Wait() }()
 	var waitErr, streamErrVal error

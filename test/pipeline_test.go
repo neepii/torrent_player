@@ -69,7 +69,7 @@ func TestPipelineIntegrationPointsCanBeFaked(t *testing.T) {
 
 	parser := fakeParser{torrent: meta}
 	tracker := fakeTracker{peers: []pipeline.PeerData{
-		{AddrPort: netip.AddrPortFrom(netip.AddrFrom4([4]byte{127,0,0,1}), 6881)},
+		{AddrPort: netip.AddrPortFrom(netip.AddrFrom4([4]byte{127, 0, 0, 1}), 6881)},
 	}}
 	source := &fakePieceSource{pieces: [][]byte{[]byte("piece0"), []byte("piece1")}}
 	playback := &fakePlayback{}
