@@ -2,6 +2,7 @@ package playback
 
 import (
 	"bufio"
+	"context"
 	"errors"
 	"io"
 	"net"
@@ -70,11 +71,22 @@ func (a *Adapter) Serve(src io.ReadSeeker) error {
 // queue, so a fragment reaches the player as soon as the remuxer flushes it
 // instead of after the whole source has been read.
 func (a *Adapter) Stream(l net.Listener, src io.ReadSeeker) error {
+	return a.StreamContext(context.Background(), l, src)
+}
+
+// StreamContext closes the listener and active player connection on cancellation.
+// The caller must also cancel blocking reads from src.
+func (a *Adapter) StreamContext(ctx context.Context, l net.Listener, src io.ReadSeeker) error {
+	stopAccept := context.AfterFunc(ctx, func() { _ = l.Close() })
+	defer stopAccept()
+
 	conn, err := l.Accept()
 	if err != nil {
 		return errf("accept player connection: %w", err)
 	}
 	defer conn.Close()
+	stopConn := context.AfterFunc(ctx, func() { _ = conn.Close() })
+	defer stopConn()
 
 	queue := make(chan []byte, streamQueueDepth)
 	done := make(chan struct{})
